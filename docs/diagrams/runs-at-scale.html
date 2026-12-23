@@ -1,0 +1,500 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Drayages · runs at scale</title>
+<!-- Geist Mono for every canvas label; the renderer refuses to draw in a fallback font. -->
+<link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="stage" width="800" height="450"></canvas>
+<script>
+/*
+ * Runs at scale. Four lists each start a big change; each change is one Oban job in a queue with
+ * two slots. A job takes a slot, changes one batch of ten rows (copy one file at a time, then index
+ * and delete in one call each) and snoozes between batches while another job takes the slot. A
+ * second change to a busy list is refused. A row answered {:later, _} goes back to the end of its
+ * own run: drawn hollow until its run's retry batch.
+ *
+ * The schedule is an event simulation in simulate(): jobs are taken by due time (ties: lower list),
+ * start at max(due, earliest free slot) on the lowest free slot, and hold it for E(n) seconds. Nothing
+ * is placed by hand; problems() checks the result against the expected times in EXPECT.
+ *
+ * Sprite phases (s = batch start, e = batch end, n = rows in the batch, k = row's place in it):
+ *   | Sprite      | Phase      | Interval                              | Position                                   | Easing     |
+ *   | row         | fly in     | run start−0.4 .. run start            | left edge to its to-do cell                | quad       |
+ *   | row         | to do      | .. s                                  | to-do cell, solid                          | none       |
+ *   | row         | to slot    | s .. s+0.25                           | to-do cell to slot grid cell k             | quad, bezier |
+ *   | row         | copy       | s+0.25+0.04k .. +0.14                 | slot grid cell k to COPY tile cell k       | quad       |
+ *   | row         | index      | s+0.39+0.04(n−1) .. +0.15             | whole block slides COPY tile to INDEX tile | cubic      |
+ *   | row         | delete     | next 0.15                             | whole block slides INDEX tile to DELETE    | cubic      |
+ *   | row         | to changed | e−0.15 .. e+0.15                      | DELETE tile to the lane's next changed cell| quad, bezier |
+ *   | row         | changed    | .. run finish+0.15+BANNER             | changed cell                               | none       |
+ *   | row         | fade       | the next FADE                         | changed cell, alpha 1 to 0                 | linear     |
+ *   | row (later) | bounce     | copy end .. +0.4                      | COPY tile cell back to to-do cell 20 or 21 | quad       |
+ *   | row (later) | hollow     | bounce end .. retry batch start       | to-do cell, hollow                         | none       |
+ *   | job token   | due        | due .. s                              | DUE spot by waiting rank (snap)            | none       |
+ *   | job token   | in slot    | s .. s+0.15, then rests to e          | from DUE or shelf to slot, then rests      | 0.15 quad in |
+ *   | job token   | snoozed    | e .. e+0.3, then shelf until next due | slot to shelf; bar width 24 x remaining/total | 0.3 quad in |
+ *   | job token   | done       | last e .. +0.3                        | in slot, alpha 1 to 0                      | linear     |
+ *   | refused     | arrive     | 4.6 .. 5.0                            | from left edge to block at lane−30         | quad       |
+ *   | refused     | hold       | 5.0 .. 6.2                            | block, thin fail outline                   | none       |
+ *   | refused     | leave      | 6.2 .. 6.6                            | back to left edge, alpha 1 to 0            | quad       |
+ *
+ * Every sprite is a pure function of t: tau = t0 + mod(t − t0, T), with t0 the start of its life.
+ */
+(() => {
+  // ---------- THEME: the only place colours and fonts are chosen ----------
+  const THEME = {
+    paper: '#f5f5f5', panel: '#ffffff', ink: '#2d3142', text: '#4f5d75', muted: '#5a6580',
+    accent: '#bf4520', batch: '#2e5aa8', out: '#0b8a5f', fail: '#b3261e',
+    // third list: '#a86a00' mixed 20% toward ink, to reach 4.5:1 on paper (it measured 4.08:1)
+    sources: ['#7a4fbf', '#0e7490', '#8f5f0d', '#c4128f'],
+    mono: '"Geist Mono"', caps: '"Geist Mono"',
+  };
+
+  const W = 800, H = 450, FPS = 20, T = 12, FRAMES = T * FPS;
+  const TOL = 1e-9, NUDGE = 1e-7;
+  const SLOTS = 2, BATCH = 10, SNOOZE = 2.0, LATER = 3.0, FLY_IN = 0.4, BANNER = 1.2, FADE = 0.3;
+  const REFUSE_HOLD = 1.2;
+  const E = n => 0.80 + 0.04 * n;                 // seconds a batch of n holds its slot
+
+  const RUNS = [
+    { list: 0, start: 0.0, rows: 20, later: { batch: 0, cells: [3, 7] } },
+    { list: 1, start: 0.3, rows: 30 },
+    { list: 2, start: 0.6, rows: 30 },
+    { list: 3, start: 0.9, rows: 30 },
+  ];
+  const REFUSED = { list: 1, at: 5.0, n: 8 };
+  const NAMES = ['files:acme', 'files:birch', 'files:cove', 'files:dune'];
+  const LATER_CELL = 20;                          // to-do cells where {:later} rows wait
+
+  // expected batches in start order (list, start, end, slot 1-based, due when it waited)
+  const EXPECT = [
+    { list: 0, start: 0.0, end: 1.2, slot: 1 },
+    { list: 1, start: 0.3, end: 1.5, slot: 2 },
+    { list: 2, start: 1.2, end: 2.4, slot: 1, due: 0.6 },
+    { list: 3, start: 1.5, end: 2.7, slot: 2, due: 0.9 },
+    { list: 0, start: 3.2, end: 4.4, slot: 1 },
+    { list: 1, start: 3.5, end: 4.7, slot: 2 },
+    { list: 2, start: 4.4, end: 5.6, slot: 1 },
+    { list: 3, start: 4.7, end: 5.9, slot: 2 },
+    { list: 1, start: 6.7, end: 7.9, slot: 1 },
+    { list: 0, start: 7.4, end: 8.28, slot: 2 },
+    { list: 2, start: 7.9, end: 9.1, slot: 1, due: 7.6 },
+    { list: 3, start: 8.28, end: 9.48, slot: 2, due: 7.9 },
+  ];
+
+  // ---------- layout ----------
+  const LANE_Y = [124, 184, 244, 304];
+  const SLOT_Y = [128, 200], SLOT_CY = [150, 222];
+  const TILE_X = [420, 496, 572], TILE_Y = [128, 200], TILE_W = 68, TILE_H = 44;
+  const TILE_LABEL = ['COPY', 'INDEX', 'DELETE'], TILE_SUB = ['per file', 'bulk', 'bulk'];
+  const DUE_X = 240, DUE_Y = [144, 168, 192];
+  const SHELF_X = [256, 296, 336, 376], SHELF_Y = 286;
+  const SLOT_X = 276;
+  const HUD_X = [16, 146, 276, 406, 536, 666];
+  const HUD_LABEL = ['TO CHANGE', 'JOBS', 'DUE', 'IN SLOTS', 'SNOOZED', 'CHANGED'];
+  const GHOSTS = [[0.05, 0.45], [0.10, 0.25], [0.15, 0.12]];
+
+  // ---------- colours and fonts, derived ----------
+  const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+  const veil = (hex, alpha) => `rgba(${rgb(hex).join(',')},${alpha})`;
+  const { paper: PAPER, panel: PANEL, ink: INK, text: MAIN, muted: MUTED, accent: ACCENT, batch: BATCH_C, out: OUT, fail: FAIL } = THEME;
+  const SOURCES = THEME.sources;
+  const RULE = veil(ACCENT, 0.18), GRID = veil(ACCENT, 0.05), PLACE = veil(INK, 0.09);
+
+  const FONTS = {
+    label: `500 11px ${THEME.mono}`,
+    tag: `11px ${THEME.caps}`,
+    title: `12px ${THEME.caps}`,
+    val: `600 18px ${THEME.mono}`,
+    banner: `600 13px ${THEME.mono}`,
+  };
+  const GLYPHS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ·:.-,';
+
+  const cv = document.getElementById('stage');
+  const ctx = cv.getContext('2d');
+  document.documentElement.style.background = PAPER;
+  const stats = { batches: [], maxBusy: 0, waited: 0 };
+  let sim = null;
+  let tracks = { rows: [], refused: [], tokens: [] };
+  let staticLayer = null;
+
+  // ---------- helpers ----------
+  const mod = (a, n) => ((a % n) + n) % n;
+  const easeQuad = u => (u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2);
+  const easeIn = u => u * u;
+  const easeCube = u => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
+  const lerp2 = (a, b, u) => [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u];
+  function bez(p0, c1, c2, p3, u) {
+    const v = 1 - u, a = v * v * v, b = 3 * v * v * u, c = 3 * v * u * u, d = u * u * u;
+    return [a * p0[0] + b * c1[0] + c * c2[0] + d * p3[0], a * p0[1] + b * c1[1] + c * c2[1] + d * p3[1]];
+  }
+  function text(g, s, x, y, font, color, align = 'left', spacing = '0em') {
+    g.font = `${font}, monospace`; g.fillStyle = color; g.textAlign = align; g.letterSpacing = spacing; g.fillText(s, x, y);
+  }
+  function box(g, x, y, color, alpha, size = 6) {
+    g.globalAlpha = alpha; g.fillStyle = color;
+    g.fillRect(Math.round(x - size / 2), Math.round(y - size / 2), size, size);
+  }
+  function cellShape(g, p, color, alpha, hollow) {
+    box(g, p[0], p[1], color, alpha, 6);
+    if (hollow) box(g, p[0], p[1], PAPER, alpha, 2);
+  }
+  function token(g, x, y, color, alpha) {
+    x = Math.round(x); y = Math.round(y);
+    g.globalAlpha = alpha; g.fillStyle = PANEL; g.fillRect(x - 5, y - 5, 10, 10);
+    g.strokeStyle = color; g.lineWidth = 2; g.strokeRect(x - 4, y - 4, 8, 8);
+  }
+
+  // ---------- resting positions ----------
+  const cellAt = (lane, i) => [119 + (i % 10) * 8, LANE_Y[lane] - 9 + Math.floor(i / 10) * 8];
+  const chgAt = (lane, c) => [667 + (c % 10) * 8, LANE_Y[lane] - 9 + Math.floor(c / 10) * 8];
+  const slotAt = (j, k) => [319 + (k % 5) * 8, SLOT_CY[j] - 5 + Math.floor(k / 5) * 8];
+  const tileAt = (col, j, k) => [TILE_X[col] + 17 + (k % 5) * 8, TILE_Y[j] + 17 + Math.floor(k / 5) * 8];
+
+  // ---------- schedule: event simulation ----------
+  function simulate() {
+    const runs = RUNS.map(r => ({
+      ...r, due: r.start, count: 0, changed: 0, finish: 0,
+      solid: Array.from({ length: r.rows }, (_, i) => i),
+      hollow: [], batches: [], byRow: Array.from({ length: r.rows }, () => []),
+    }));
+    const free = Array(SLOTS).fill(0);
+    const pending = runs.slice();
+    const all = [];
+    while (pending.length) {
+      pending.sort((a, b) => (Math.abs(a.due - b.due) > TOL ? a.due - b.due : a.list - b.list));
+      const run = pending.shift();
+      const start = Math.max(run.due, Math.min(...free));
+      const slot = free.findIndex(f => f <= start + TOL);
+      const retry = run.solid.length === 0;
+      const members = retry
+        ? run.hollow.splice(0, BATCH).map((h, k) => ({ row: h.row, k, src: h.cell, retry: true, later: false }))
+        : run.solid.splice(0, BATCH).map((row, k) => ({ row, k, src: row, retry: false, later: false }));
+      if (!retry && run.later && run.count === run.later.batch) for (const k of run.later.cells) members[k].later = true;
+      const batch = { list: run.list, due: run.due, start, end: start + E(members.length), slot, n: members.length, members };
+      free[slot] = batch.end;
+      for (const m of members) {
+        m.batch = batch;
+        if (m.later) { m.hollow = LATER_CELL + run.hollow.length; run.hollow.push({ row: m.row, cell: m.hollow }); }
+        else m.chg = run.changed++;
+        run.byRow[m.row].push(m);
+      }
+      run.batches.push(batch); all.push(batch);
+      run.count++;
+      if (run.solid.length) run.due = batch.end + SNOOZE;
+      else if (run.hollow.length) run.due = batch.end + LATER;
+      else { run.finish = batch.end; continue; }
+      pending.push(run);
+    }
+    all.sort((a, b) => a.start - b.start || a.list - b.list);
+    for (const b of all) b.busyAtDue = all.filter(c => c !== b && c.start <= b.due + TOL && c.end > b.due + TOL).length;
+    stats.batches = all.map(b => ({ list: b.list, due: b.due, start: b.start, end: b.end, slot: b.slot, n: b.n }));
+    stats.maxBusy = Math.max(...all.map(b => all.filter(c => c.start <= b.start + TOL && c.end > b.start + TOL).length));
+    stats.waited = all.filter(b => b.start > b.due + TOL).length;
+    sim = { runs, all };
+  }
+
+  // ---------- timelines ----------
+  function track(t0, list, c) { return { t0, list, c, segs: [] }; }
+  function push(tr, a, b, ph, pts, o = {}) {
+    if (b - a <= TOL) return;
+    tr.segs.push({ a, b, ph, pts, c: o.c || tr.c, hollow: !!o.hollow, fade: !!o.fade, bar: o.bar || null, dueAt: o.dueAt, ease: o.ease || easeQuad });
+  }
+
+  function rowTrack(run, row) {
+    const L = run.list, tr = track(run.start - FLY_IN, L, SOURCES[L]);
+    let t = run.start;
+    push(tr, run.start - FLY_IN, run.start, 'fly', [[-6, LANE_Y[L]], cellAt(L, row)]);
+    for (const m of run.byRow[row]) {
+      const B = m.batch, s = B.start, e = B.end, j = B.slot, k = m.k;
+      const src = cellAt(L, m.src), sp = slotAt(j, k), cp = tileAt(0, j, k);
+      push(tr, t, s, m.retry ? 'hollow' : 'todo', [src], { hollow: m.retry });
+      push(tr, s, s + 0.25, 'slot', [src, [src[0] + 40, src[1]], [sp[0] - 40, sp[1]], sp]);
+      const cs = s + 0.25 + 0.04 * k, ce = cs + 0.14;
+      push(tr, s + 0.25, cs, 'wait', [sp]);
+      push(tr, cs, ce, 'copy', [sp, cp]);
+      if (m.later) {
+        const hp = cellAt(L, m.hollow);
+        push(tr, ce, ce + 0.4, 'bounce', [cp, hp]);
+        t = ce + 0.4;
+      } else {
+        const is = s + 0.39 + 0.04 * (B.n - 1), ds = is + 0.15;
+        const ip = tileAt(1, j, k), dp = tileAt(2, j, k), cg = chgAt(L, m.chg);
+        const F = run.finish + 0.15 + BANNER;
+        push(tr, ce, is, 'wait', [cp]);
+        push(tr, is, ds, 'index', [cp, ip], { ease: easeCube });
+        push(tr, ds, ds + 0.15, 'delete', [ip, dp], { ease: easeCube });
+        push(tr, e - 0.15, e + 0.15, 'toChg', [dp, [dp[0] + 30, dp[1] - 10], [cg[0] - 30, cg[1]], cg], { c: OUT });
+        push(tr, e + 0.15, F, 'changed', [cg], { c: OUT });
+        push(tr, F, F + FADE, 'fade', [cg], { c: OUT, fade: true });
+        t = F + FADE;
+      }
+    }
+    return tr;
+  }
+
+  function refusedTrack(k) {
+    const L = REFUSED.list, col = k % 4, r = Math.floor(k / 4);
+    const tx = 119 + col * 8, ty = LANE_Y[L] - 27 + r * 8;
+    const tr = track(4.6, L, FAIL);
+    push(tr, 4.6, 5.0, 'arrive', [[-6, ty], [tx, ty]]);
+    push(tr, 5.0, 5.0 + REFUSE_HOLD, 'hold', [[tx, ty]]);
+    push(tr, 5.0 + REFUSE_HOLD, 5.0 + REFUSE_HOLD + 0.4, 'leave', [[tx, ty], [-6, ty]], { fade: true });
+    return tr;
+  }
+
+  function tokenTrack(run) {
+    const L = run.list, tr = track(run.start, L, SOURCES[L]);
+    const shelf = [SHELF_X[L], SHELF_Y];
+    run.batches.forEach((B, i) => {
+      const s = B.start, e = B.end, slotP = [SLOT_X, SLOT_CY[B.slot]];
+      const nxt = run.batches[i + 1];
+      if (s > B.due + TOL) push(tr, B.due, s, 'due', null, { dueAt: B.due });
+      const from = i > 0 && s <= B.due + TOL ? shelf : [DUE_X, DUE_Y[0]];
+      push(tr, s, s + 0.15, 'slotin', [from, slotP], { ease: easeIn });
+      push(tr, s + 0.15, e, 'inslot', [slotP]);
+      if (nxt) {
+        push(tr, e, e + 0.3, 'snooze', [slotP, shelf], { ease: easeIn });
+        push(tr, e + 0.3, nxt.due, 'shelf', [shelf], { bar: [e, nxt.due] });
+      } else {
+        push(tr, e, e + 0.3, 'done', [slotP], { fade: true });
+      }
+    });
+    return tr;
+  }
+
+  function buildTracks() {
+    const rows = [], tokens = [];
+    for (const run of sim.runs) {
+      for (let r = 0; r < run.rows; r++) rows.push(rowTrack(run, r));
+      tokens.push(tokenTrack(run));
+    }
+    const refused = Array.from({ length: REFUSED.n }, (_, k) => refusedTrack(k));
+    tracks = { rows, refused, tokens };
+  }
+
+  // the sprite's state at global time t: position, phase, colour, alpha
+  function stateOf(tr, t) {
+    const tau = tr.t0 + mod(t - tr.t0 + NUDGE, T);
+    for (const sg of tr.segs) {
+      if (tau < sg.a || tau >= sg.b) continue;
+      const u = (tau - sg.a) / (sg.b - sg.a), eu = sg.ease(u);
+      let pos = null;
+      if (sg.pts) {
+        const p = sg.pts;
+        pos = p.length === 1 ? p[0] : p.length === 2 ? lerp2(p[0], p[1], eu) : bez(p[0], p[1], p[2], p[3], eu);
+      }
+      return {
+        tr, ph: sg.ph, pos, c: sg.c, hollow: sg.hollow, tau, dueAt: sg.dueAt, bar: sg.bar,
+        alpha: sg.fade ? 1 - u : 1, moving: !!sg.pts && sg.pts.length > 1,
+      };
+    }
+    return null;
+  }
+
+  function precompute() {
+    simulate();
+    buildTracks();
+  }
+
+  // ---------- drawing ----------
+  function drawStatic(g) {
+    g.globalAlpha = 1;
+    g.fillStyle = PAPER; g.fillRect(0, 0, W, H);
+    g.strokeStyle = GRID; g.lineWidth = 1; g.beginPath();
+    for (let x = 0; x <= W; x += 24) { g.moveTo(x + 0.5, 0); g.lineTo(x + 0.5, H); }
+    for (let y = 0; y <= H; y += 24) { g.moveTo(0, y + 0.5); g.lineTo(W, y + 0.5); }
+    g.stroke();
+
+    text(g, 'DRAYAGES · FOUR LISTS, ONE QUEUE', 16, 24, FONTS.title, ACCENT, 'left', '0.17em');
+    text(g, 'LISTS', 16, 84, FONTS.tag, MUTED, 'left', '0.14em');
+    text(g, 'ROWS', 116, 84, FONTS.tag, MUTED, 'left', '0.14em');
+    text(g, 'OBAN QUEUE · 2 SLOTS', 220, 84, FONTS.tag, MUTED, 'left', '0.14em');
+    text(g, 'STORAGE API', 416, 84, FONTS.tag, MUTED, 'left', '0.14em');
+    text(g, 'CHANGED', 664, 84, FONTS.tag, MUTED, 'left', '0.14em');
+
+    NAMES.forEach((name, L) => {
+      g.globalAlpha = 1; g.fillStyle = SOURCES[L]; g.beginPath(); g.arc(104, LANE_Y[L], 5, 0, Math.PI * 2); g.fill();
+      text(g, name, 92, LANE_Y[L] + 4, FONTS.label, MAIN, 'right');
+      for (let i = 0; i < 30; i++) { const p = cellAt(L, i); box(g, p[0], p[1], PLACE, 1); }
+      for (let c = 0; c < 30; c++) { const p = chgAt(L, c); box(g, p[0], p[1], PLACE, 1); }
+    });
+
+    g.globalAlpha = 1;
+    g.beginPath(); g.roundRect(220, 96, 180, 236, 6); g.fillStyle = PANEL; g.fill();
+    g.strokeStyle = RULE; g.lineWidth = 1; g.stroke();
+    text(g, 'DUE', 228, 120, FONTS.tag, MUTED, 'left', '0.14em');
+    for (let j = 0; j < SLOTS; j++) {
+      g.beginPath(); g.roundRect(260, SLOT_Y[j], 128, 44, 4);
+      g.strokeStyle = BATCH_C; g.lineWidth = 1; g.stroke();
+      text(g, `SLOT ${j + 1}`, 266, SLOT_Y[j] + 12, FONTS.tag, BATCH_C, 'left', '0.14em');
+      for (let k = 0; k < BATCH; k++) { const p = slotAt(j, k); box(g, p[0], p[1], PLACE, 1); }
+    }
+    text(g, 'SNOOZED', 236, 262, FONTS.tag, MUTED, 'left', '0.14em');
+
+    g.beginPath(); g.roundRect(416, 96, 228, 236, 6); g.fillStyle = PANEL; g.fill();
+    g.strokeStyle = RULE; g.lineWidth = 1; g.stroke();
+    for (let col = 0; col < 3; col++) {
+      const cx = TILE_X[col] + TILE_W / 2;
+      text(g, TILE_LABEL[col], cx, 112, FONTS.tag, INK, 'center', '0.14em');
+      text(g, TILE_SUB[col], cx, 262, FONTS.label, MUTED, 'center');
+      for (let j = 0; j < SLOTS; j++) {
+        g.beginPath(); g.roundRect(TILE_X[col], TILE_Y[j], TILE_W, TILE_H, 4);
+        g.fillStyle = PANEL; g.fill(); g.strokeStyle = OUT; g.lineWidth = 1; g.stroke();
+        for (let k = 0; k < BATCH; k++) { const p = tileAt(col, j, k); box(g, p[0], p[1], PLACE, 1); }
+      }
+    }
+
+    text(g, 'hollow: a row to try again · bar: stagger left', 16, 352, FONTS.label, MUTED);
+
+    HUD_LABEL.forEach((label, k) => {
+      g.beginPath(); g.roundRect(HUD_X[k], 390, 122, 44, 4);
+      g.fillStyle = PANEL; g.fill(); g.strokeStyle = RULE; g.lineWidth = 1; g.stroke();
+      text(g, label, HUD_X[k] + 10, 406, FONTS.tag, MUTED, 'left', '0.14em');
+    });
+  }
+
+  function render(i) {
+    const t = mod(i, FRAMES) / FPS;
+    ctx.globalAlpha = 1;
+    ctx.drawImage(staticLayer, 0, 0);
+
+    const cells = [];
+    for (const tr of tracks.rows) { const st = stateOf(tr, t); if (st) cells.push(st); }
+    const refused = [];
+    for (const tr of tracks.refused) { const st = stateOf(tr, t); if (st) refused.push(st); }
+    const toks = [];
+    for (const tr of tracks.tokens) { const st = stateOf(tr, t); if (st) toks.push(st); }
+
+    // due jobs wait in the DUE column: earliest due first, then lower list
+    toks.filter(s => s.ph === 'due')
+      .sort((a, b) => a.dueAt - b.dueAt || a.tr.list - b.tr.list)
+      .forEach((s, r) => { s.pos = [DUE_X, DUE_Y[r]]; });
+
+    const count = { todo: 0, changed: 0, due: 0, inSlot: 0, snooze: 0, jobs: toks.length };
+    for (const st of cells) {
+      if (st.ph === 'todo' || st.ph === 'hollow') count.todo++;
+      else if (st.ph === 'changed' || st.ph === 'fade') count.changed++;
+    }
+    for (const st of toks) {
+      if (st.ph === 'due') count.due++;
+      else if (st.ph === 'slotin' || st.ph === 'inslot') count.inSlot++;
+      else if (st.ph === 'snooze' || st.ph === 'shelf') count.snooze++;
+    }
+
+    // rows and the refused block: resting first, then moving ones with halo and ghosts
+    const sprites = cells.concat(refused);
+    for (const st of sprites) if (!st.moving) cellShape(ctx, st.pos, st.c, 1, st.hollow);
+    for (const st of sprites) {
+      if (!st.moving) continue;
+      const [x, y] = st.pos;
+      box(ctx, x, y, st.c, 0.22, 10);
+      for (const [d, a] of GHOSTS) {
+        const g = stateOf(st.tr, t - d);
+        if (g && g.moving && g.ph === st.ph) box(ctx, g.pos[0], g.pos[1], g.c, a, 6);
+      }
+      cellShape(ctx, [x, y], st.c, st.alpha, false);
+    }
+    if (refused.some(st => st.ph === 'hold')) {
+      ctx.globalAlpha = 1; ctx.strokeStyle = FAIL; ctx.lineWidth = 1; ctx.strokeRect(113.5, 151.5, 36, 20);
+    }
+
+    // job tokens
+    for (const st of toks) {
+      const [x, y] = st.pos;
+      if (st.ph === 'shelf') {
+        const e = st.bar[0], due = st.bar[1], w = 24 * (due - st.tau) / (due - e);
+        ctx.globalAlpha = 1; ctx.fillStyle = PLACE; ctx.fillRect(x - 12, 300, 24, 3);
+        ctx.fillStyle = st.c; ctx.fillRect(x + 12 - w, 300, w, 3);
+      }
+      if (st.moving) {
+        box(ctx, x, y, st.c, 0.22, 14);
+        for (const [d, a] of GHOSTS) {
+          const g = stateOf(st.tr, t - d);
+          if (g && g.moving && g.ph === st.ph) box(ctx, g.pos[0], g.pos[1], g.c, a, 10);
+        }
+      }
+      token(ctx, x, y, st.c, st.alpha);
+    }
+    ctx.globalAlpha = 1;
+
+    // text drawn from state
+    text(ctx, `${count.inSlot} OF ${SLOTS} SLOTS BUSY`, 784, 24, FONTS.tag, MUTED, 'right', '0.14em');
+    sim.runs.forEach((run, L) => {
+      const from = run.finish + 0.15;
+      if (mod(t - from + NUDGE, T) < BANNER) {
+        const n = cells.filter(st => st.tr.list === L && (st.ph === 'changed' || st.ph === 'fade')).length;
+        text(ctx, `${n} FILES MOVED`, 704, LANE_Y[L] + 28, FONTS.banner, SOURCES[L], 'center');
+      }
+    });
+    if (mod(t - REFUSED.at + NUDGE, T) < REFUSE_HOLD) {
+      text(ctx, `REFUSED · another change to ${NAMES[REFUSED.list]} is still under way`, 16, 372, FONTS.banner, FAIL, 'left');
+    }
+    const vals = [count.todo, count.jobs, count.due, count.inSlot, count.snooze, count.changed];
+    const valColor = [INK, INK, BATCH_C, BATCH_C, INK, INK];
+    vals.forEach((v, k) => text(ctx, String(v), HUD_X[k] + 10, 426, FONTS.val, valColor[k]));
+  }
+
+  // ---------- public contract (render_gif.mjs reads this) ----------
+  const ready = (async () => {
+    await Promise.all(Object.values(FONTS).map(font => document.fonts.load(font, GLYPHS)));
+    await document.fonts.ready;
+    precompute();
+    staticLayer = document.createElement('canvas');
+    staticLayer.width = W; staticLayer.height = H;
+    drawStatic(staticLayer.getContext('2d'));
+    if (!navigator.webdriver) {
+      const loop = () => { render(Math.floor((performance.now() / 1000) * FPS)); requestAnimationFrame(loop); };
+      requestAnimationFrame(loop);
+    }
+  })();
+
+  window.scene = {
+    meta: {
+      width: W, height: H, fps: FPS, frames: FRAMES,
+      fonts: Object.values(FONTS),
+      keyColors: [...new Set([PAPER, INK, ACCENT, BATCH_C, OUT, FAIL, ...SOURCES])],
+    },
+    ready,
+    frame(i) { render(i); return cv.toDataURL('image/png'); },
+    stats,
+    problems() {
+      const out = [];
+      if (stats.maxBusy > SLOTS) out.push(`${stats.maxBusy} batches overlap; there are ${SLOTS} slots`);
+      if (sim.all.length !== EXPECT.length) out.push(`${sim.all.length} batches, expected ${EXPECT.length}`);
+      EXPECT.forEach((x, i) => {
+        const b = sim.all[i];
+        if (!b) return;
+        const bad = b.list !== x.list || b.slot + 1 !== x.slot
+          || Math.abs(b.start - x.start) > 0.01 || Math.abs(b.end - x.end) > 0.01
+          || (x.due !== undefined && Math.abs(b.due - x.due) > 0.01);
+        if (bad) out.push(`batch ${i} is ${NAMES[b.list]} ${b.start.toFixed(2)}-${b.end.toFixed(2)} on slot ${b.slot + 1}; expected ${NAMES[x.list]} ${x.start.toFixed(2)}-${x.end.toFixed(2)} on slot ${x.slot}`);
+      });
+      for (const b of sim.all) {
+        if (b.start > b.due + TOL && b.busyAtDue < SLOTS) out.push(`${NAMES[b.list]} waited for a slot while one was free`);
+      }
+      let lastFade = 0;
+      for (const run of sim.runs) {
+        const fadeEnd = run.finish + 0.15 + BANNER + FADE;
+        lastFade = Math.max(lastFade, fadeEnd);
+        if (fadeEnd - (run.start - FLY_IN) >= T - FLY_IN) out.push(`${NAMES[run.list]} fly-in to fade is not shorter than ${T - FLY_IN} s`);
+        if (run.changed !== run.rows) out.push(`${NAMES[run.list]} has ${run.changed} changed cells for ${run.rows} rows`);
+      }
+      if (lastFade > T - FLY_IN) out.push(`last fade ends at ${lastFade.toFixed(2)} s, after ${T - FLY_IN} s`);
+      const rr = sim.runs[REFUSED.list];
+      if (REFUSED.at < rr.start || REFUSED.at > rr.finish) out.push(`refused change at ${REFUSED.at} s is outside its run`);
+      if (SOURCES.length < RUNS.length) out.push(`THEME.sources has ${SOURCES.length} colours for ${RUNS.length} lists`);
+      return out;
+    },
+  };
+})();
+</script>
+</body>
+</html>

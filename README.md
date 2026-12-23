@@ -8,6 +8,20 @@ Up to the operation's `inline` limit the change is made in the request. Above it
 
 The library owns no table. The host keeps its runs behind the `Drayages.Store` behaviour, so it keeps its own schema, policies and foreign keys.
 
+## How it works
+
+![Flowchart of Drayages.start/5. The change is checked and its rows are found, at most 10,000. If they fit the operation's inline limit they are changed in the request, a batch at a time, and the answer is {:done, tally}. Otherwise a run and its job are recorded in one transaction and the answer is {:started, run}: the job changes one batch, snoozes while rows are left, and the run finishes with a tally, a sentence and a notice.](docs/diagrams/how-it-works.png)
+
+A run is one row in the host's store and one job in Oban, whatever the number of rows it covers. Between batches the job is snoozed, so it holds a place in the queue only while a batch is being changed.
+
+![The life of a run. Requested, queued, running and finished are its main phases. While rows are left the job is snoozed between batches. Rows answered {:later, sentence} are tried again after the others and given up after ten tries in which nothing moved. A run someone stops ends stopped, and a run no job will finish ends failed.](docs/diagrams/run-lifecycle.png)
+
+## Architecture
+
+![Architecture. In the host app a list page calls Drayages.start/5, an operation finds and changes rows, and a run store keeps the runs. Drayages records runs through the store, enqueues one Workers.Batch job per run in Oban and broadcasts every change on Phoenix.PubSub, which the page listens to. Oban runs the job, which asks Drayages for one batch at a time. Workers.FailStalled fails the runs whose job is gone.](docs/diagrams/architecture.png)
+
+The host writes the top row: the page that starts a change and shows how far it is, the operation and the store. Oban and Phoenix.PubSub are the ones it already runs.
+
 ## Installation
 
 ```elixir
@@ -125,6 +139,56 @@ def handle_event("select", params, socket),
 ```
 
 `page_ids/1` is the host's: the ids of the page shown, in the order the page lists them. That order decides what lies between two boxes.
+
+## Example: moving files
+
+Say that moving one file takes three calls to a storage service: copy it to the new folder, add the copy to the folder's index, delete the original. The index and the delete take many files in one call. The copy takes one. The service and its calls are made up for the example.
+
+`MyApp.Files.Move.perform/4` is handed a batch of ten ids. It copies the ten files one call at a time, then indexes and deletes the ones that were copied with one call each: twelve calls for the batch, where a file at a time would take thirty.
+
+![Sequence of one batch of a file move. Workers.Batch calls Drayages.batch/1, which hands ten ids to MyApp.Files.Move.perform/4. The operation calls POST /copy once for each of the ten files, then POST /index once and POST /delete once for the files that were copied, and answers an outcome for each id. Drayages writes the run and broadcasts, answers {:more, 2}, and the job snoozes for two seconds.](docs/diagrams/file-move-batch.png)
+
+What the copy answers decides what `perform/4` answers for that file:
+
+| The copy answers | `perform/4` answers | The file counts as |
+| ---------------- | ------------------- | ------------------ |
+| 200 | `:ok` | moved |
+| 429 | `{:later, "Q3.pdf is waiting for the storage service."}` | tried again once the others are done |
+| any other error | `{:error, "Q3.pdf could not be copied."}` | not moved, with that sentence |
+| 404 | nothing: the id is left out of the map | no longer there |
+
+A folder is moved by the same operation, with a filter in place of ticked ids:
+
+```elixir
+{:started, run} =
+  Drayages.start(MyApp.Files.Move, {:matching, %{"folder" => "Inbox"}}, params, context, user)
+```
+
+`matching/4` answers the ids of the folder's files and the rest is the same. With the default limits (`inline: 100`, `batch: 10`, `stagger_s: 2`):
+
+| Files  | Changed        | Batches | Copy calls | Index calls | Delete calls | Calls  | A file at a time |
+| -----: | -------------- | ------: | ---------: | ----------: | -----------: | -----: | ---------------: |
+| 3      | in the request | 1       | 3          | 1           | 1            | 5      | 9                |
+| 100    | in the request | 10      | 100        | 10          | 10           | 120    | 300              |
+| 1,240  | by a run       | 124     | 1,240      | 124         | 124          | 1,488  | 3,720            |
+| 10,000 | by a run       | 1,000   | 10,000     | 1,000       | 1,000        | 12,000 | 30,000           |
+
+The run of 1,240 files pauses 123 times, a little over four minutes in all. An operation whose bulk calls take more rows can raise `batch` in its `limits/0`.
+
+### Many runs at once
+
+<picture>
+  <source srcset="docs/diagrams/runs-at-scale-still.png" media="(prefers-reduced-motion: reduce)">
+  <img src="docs/diagrams/runs-at-scale.gif" alt="Four lists each start a change of 20 or 30 files. Each change becomes one job in an Oban queue with two slots. A job takes a slot, sends a batch of ten files through the storage service (copied one file at a time, then indexed and deleted in one call each) and snoozes for two seconds while another list's job takes the slot. Jobs that come due while both slots are busy wait their turn. Two files whose copy is put off go back to their list and are moved in a last, smaller batch. A second change to a list that already has one under way is refused. Each list ends with all of its files moved.">
+</picture>
+
+- A run is one job. Its rows stay on the run, in the host's store, so a change to 10,000 rows adds one job to the queue.
+- The queue's limit bounds the work: with `queues: [drayages: 2]`, two batches are changed at once on a node, whatever the number of runs.
+- After every batch the job snoozes for `stagger_s` and its slot goes to a run that is due. Runs take turns, and readers and other people's requests get theirs.
+- A list takes one run at a time. A second change to it is refused in the request, with a sentence, so nothing queues behind a busy list.
+- A row answered `{:later, sentence}` goes to the back of its run. It is tried again every `later_s` once the others are done, and given up after ten tries in which nothing moved.
+
+The lists, the numbers of files and the seconds are the animation's. The two slots, the batch of ten and the two seconds of stagger are the values this README uses; the wait before a row is tried again is drawn as three seconds and is thirty by default.
 
 ## License
 

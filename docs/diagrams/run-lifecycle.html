@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>The life of a run</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #f5f5f5;
+      --color-ink:     #2d3142;
+      --color-muted:   #4f5d75;
+      --color-accent:  #bf4520;
+      --font-sans:     'Geist', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', serif;
+      --font-mono:     'Geist Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1200px; width: 100%; }
+    /* The SVG holds its readable width (min-width == the viewBox width, so the
+       type ramp is never silently scaled down). This wrapper lets a narrow
+       screen scroll the diagram instead of the whole page. */
+    .diagram-container { width: 100%; overflow-x: auto; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+
+    svg { width: 100%; min-width: 960px; display: block; }
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Lifecycle · Drayages</p>
+    <h1>The life of a run</h1>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 960 608" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="run-lifecycle-title run-lifecycle-desc">
+        <title id="run-lifecycle-title">The life of a run</title>
+        <desc id="run-lifecycle-desc">A run is requested, queued, running and finished; between batches its job is snoozed, rows that are not ready are tried again, and a run can end stopped or failed.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+        </defs>
+
+        <rect width="100%" height="100%" fill="#f5f5f5"/>
+
+        <!-- Bands -->
+        <rect x="24" y="44" width="912" height="120" rx="8" fill="rgba(79,93,117,0.035)" stroke="rgba(45,49,66,0.12)"/>
+        <rect x="24" y="400" width="912" height="104" rx="8" fill="rgba(45,49,66,0.035)" stroke="rgba(45,49,66,0.12)"/>
+        <text x="40" y="64" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">WAIT / RECOVERY</text>
+        <text x="40" y="208" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">PRIMARY PHASES</text>
+        <text x="40" y="420" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">TERMINAL OUTCOMES</text>
+
+        <!-- Transitions (behind states) -->
+        <line x1="168" y1="256" x2="224" y2="256" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="352" y1="256" x2="408" y2="256" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="448" y1="220" x2="448" y2="140" stroke="#4f5d75" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+        <line x1="488" y1="140" x2="488" y2="220" stroke="#4f5d75" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+        <line x1="608" y1="220" x2="608" y2="140" stroke="#4f5d75" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+        <line x1="648" y1="140" x2="648" y2="220" stroke="#4f5d75" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+        <line x1="688" y1="256" x2="784" y2="256" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <line x1="472" y1="292" x2="472" y2="416" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <line x1="624" y1="292" x2="624" y2="416" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- Transition labels, each on an opaque mask clear of its stroke -->
+        <g font-family="'Geist Mono', monospace" font-size="7" text-anchor="middle" letter-spacing="0.08em" fill="#4f5d75">
+          <rect x="178" y="236" width="36" height="12" rx="2" fill="#f5f5f5"/><text x="196" y="245">RECORD</text>
+          <rect x="360" y="236" width="40" height="12" rx="2" fill="#f5f5f5"/><text x="380" y="245">BATCH 1</text>
+          <rect x="388" y="174" width="52" height="12" rx="2" fill="#f5f5f5"/><text x="414" y="183">ROWS LEFT</text>
+          <rect x="496" y="174" width="52" height="12" rx="2" fill="#f5f5f5"/><text x="522" y="183">STAGGER_S</text>
+          <rect x="564" y="174" width="36" height="12" rx="2" fill="#f5f5f5"/><text x="582" y="183">:LATER</text>
+          <rect x="656" y="174" width="44" height="12" rx="2" fill="#f5f5f5"/><text x="678" y="183">LATER_S</text>
+          <rect x="710" y="236" width="52" height="12" rx="2" fill="#f5f5f5"/><text x="736" y="245" fill="#bf4520">NONE LEFT</text>
+          <rect x="428" y="338" width="36" height="12" rx="2" fill="#f5f5f5"/><text x="446" y="347">STOP/2</text>
+          <rect x="632" y="338" width="36" height="12" rx="2" fill="#f5f5f5"/><text x="650" y="347">FAIL/1</text>
+        </g>
+
+        <!-- Primary rail -->
+        <g text-anchor="middle">
+          <!-- Requested -->
+          <rect x="40" y="220" width="128" height="72" rx="8" fill="#ffffff" stroke="#2d3142"/>
+          <text x="104" y="251" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Requested</text>
+          <text x="104" y="270" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace">start/5 · &gt; inline</text>
+          <!-- Queued -->
+          <rect x="224" y="220" width="128" height="72" rx="8" fill="#ffffff" stroke="#2d3142"/>
+          <text x="288" y="251" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Queued</text>
+          <text x="288" y="270" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace">run + job recorded</text>
+          <!-- Running -->
+          <rect x="408" y="220" width="280" height="72" rx="8" fill="#ffffff" stroke="#2d3142"/>
+          <text x="548" y="251" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Running</text>
+          <text x="548" y="270" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace">one batch per job execution</text>
+          <!-- Finished (focal, ringed end dot) -->
+          <rect x="784" y="220" width="128" height="72" rx="8" fill="rgba(191,69,32,0.08)" stroke="#bf4520"/>
+          <circle cx="808" cy="244" r="7" fill="none" stroke="#bf4520"/>
+          <circle cx="808" cy="244" r="4" fill="#bf4520"/>
+          <text x="848" y="251" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Finished</text>
+          <text x="848" y="270" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace">sentence · notice</text>
+        </g>
+
+        <!-- Wait / recovery states -->
+        <g text-anchor="middle">
+          <!-- Snoozed -->
+          <rect x="404" y="68" width="128" height="72" rx="8" fill="#f5f5f5" stroke="#4f5d75" stroke-dasharray="5,4"/>
+          <rect x="414" y="78" width="32" height="12" rx="2" fill="none" stroke="rgba(79,93,117,0.45)"/>
+          <text x="430" y="87" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.08em">WAIT</text>
+          <text x="468" y="111" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Snoozed</text>
+          <text x="468" y="126" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace">between batches</text>
+          <!-- Trying again -->
+          <rect x="564" y="68" width="128" height="72" rx="8" fill="#f5f5f5" stroke="#4f5d75" stroke-dasharray="5,4"/>
+          <rect x="574" y="78" width="36" height="12" rx="2" fill="none" stroke="rgba(79,93,117,0.45)"/>
+          <text x="592" y="87" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.08em">RETRY</text>
+          <text x="628" y="111" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Trying again</text>
+          <text x="628" y="126" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace">gives up after 10 stalls</text>
+        </g>
+
+        <!-- Terminal outcomes: text, border and dash differ -->
+        <g text-anchor="middle">
+          <!-- Stopped -->
+          <rect x="408" y="416" width="128" height="72" rx="8" fill="rgba(45,49,66,0.04)" stroke="#4f5d75"/>
+          <rect x="418" y="426" width="52" height="12" rx="2" fill="none" stroke="rgba(79,93,117,0.45)"/>
+          <text x="444" y="435" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.08em">TERMINAL</text>
+          <text x="472" y="459" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Stopped</text>
+          <text x="472" y="474" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace">what is done stays done</text>
+          <!-- Failed -->
+          <rect x="560" y="416" width="128" height="72" rx="8" fill="rgba(45,49,66,0.04)" stroke="#4f5d75" stroke-width="1.5" stroke-dasharray="3,3"/>
+          <rect x="570" y="426" width="52" height="12" rx="2" fill="none" stroke="rgba(79,93,117,0.45)"/>
+          <text x="596" y="435" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.08em">TERMINAL</text>
+          <text x="624" y="459" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif">Failed</text>
+          <text x="624" y="474" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace">no job will finish it</text>
+        </g>
+
+        <!-- Legend strip -->
+        <line x1="24" y1="528" x2="936" y2="528" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+        <text x="24" y="544" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+
+        <rect x="24" y="560" width="14" height="10" rx="2" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="44" y="568" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Phase</text>
+
+        <rect x="120" y="560" width="14" height="10" rx="2" fill="#f5f5f5" stroke="#4f5d75" stroke-width="1" stroke-dasharray="3,2"/>
+        <text x="140" y="568" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Wait or retry</text>
+
+        <rect x="256" y="560" width="14" height="10" rx="2" fill="rgba(45,49,66,0.04)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="276" y="568" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Stopped</text>
+
+        <rect x="364" y="560" width="14" height="10" rx="2" fill="rgba(45,49,66,0.04)" stroke="#4f5d75" stroke-width="1.5" stroke-dasharray="3,3"/>
+        <text x="384" y="568" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Failed</text>
+
+        <rect x="464" y="560" width="14" height="10" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+        <text x="484" y="568" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Happy end</text>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>
