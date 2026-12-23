@@ -12,9 +12,9 @@ The library owns no table. The host keeps its runs behind the `Drayages.Store` b
 
 ![Flowchart of Drayages.start/5. The change is checked and its rows are found, at most 10,000. If they fit the operation's inline limit they are changed in the request, a batch at a time, and the answer is {:done, tally}. Otherwise a run and its job are recorded in one transaction and the answer is {:started, run}: the job changes one batch, snoozes while rows are left, and the run finishes with a tally, a sentence and a notice.](docs/diagrams/how-it-works.png)
 
-A run is one row in the host's store and one job in Oban, whatever the number of rows it covers. Between batches the job is snoozed, so it holds a place in the queue only while a batch is being changed.
+A run is one row in the host's store and one job in Oban, whatever the number of rows it covers. Between batches the job is snoozed, so it holds a slot of the queue only while a batch is being changed.
 
-![The life of a run. Requested, queued, running and finished are its main phases. While rows are left the job is snoozed between batches. Rows answered {:later, sentence} are tried again after the others and given up after ten tries in which nothing moved. A run someone stops ends stopped, and a run no job will finish ends failed.](docs/diagrams/run-lifecycle.png)
+![The life of a run. Requested, queued, running and finished are its main phases. While rows are left the job is snoozed between batches. Rows answered {:later, sentence} are tried again after the others and given up after ten tries in a row in which nothing moved. A run someone stops ends stopped, and a run no job will finish ends failed.](docs/diagrams/run-lifecycle.png)
 
 ## Architecture
 
@@ -179,16 +179,16 @@ The run of 1,240 files pauses 123 times, a little over four minutes in all. An o
 
 <picture>
   <source srcset="docs/diagrams/runs-at-scale-still.png" media="(prefers-reduced-motion: reduce)">
-  <img src="docs/diagrams/runs-at-scale.gif" alt="Four lists each start a change of 20 or 30 files. Each change becomes one job in an Oban queue with two slots. A job takes a slot, sends a batch of ten files through the storage service (copied one file at a time, then indexed and deleted in one call each) and snoozes for two seconds while another list's job takes the slot. Jobs that come due while both slots are busy wait their turn. Two files whose copy is put off go back to their list and are moved in a last, smaller batch. A second change to a list that already has one under way is refused. Each list ends with all of its files moved.">
+  <img src="docs/diagrams/runs-at-scale.gif" alt="Four lists each start a change of 20 or 30 files. Each change becomes one job in an Oban queue with two slots. A job takes a slot, sends a batch of ten files through the storage service (copied one file at a time, then indexed and deleted in one call each) and snoozes for two seconds while another list's job takes the slot. Jobs that come due while both slots are busy wait their turn. Two files whose copy is put off go back to their list and are moved in a last, smaller batch. A second change to a list that already has a run under way is refused when it too would run in the background. Each list ends with all of its files moved.">
 </picture>
 
 - A run is one job. Its rows stay on the run, in the host's store, so a change to 10,000 rows adds one job to the queue.
 - The queue's limit bounds the work: with `queues: [drayages: 2]`, two batches are changed at once on a node, whatever the number of runs.
 - After every batch the job snoozes for `stagger_s` and its slot goes to a run that is due. Runs take turns, and readers and other people's requests get theirs.
-- A list takes one run at a time. A second change to it is refused in the request, with a sentence, so nothing queues behind a busy list.
-- A row answered `{:later, sentence}` goes to the back of its run. It is tried again every `later_s` once the others are done, and given up after ten tries in which nothing moved.
+- A list takes one run at a time. A second change to it that would also run in the background is refused in the request, with a sentence, so nothing queues behind a busy list. A change small enough for the request is made at once.
+- A row answered `{:later, sentence}` goes to the back of its run. It is tried again every `later_s` once the others are done, and given up after ten tries in a row in which nothing moved.
 
-The lists, the numbers of files and the seconds are the animation's. The two slots, the batch of ten and the two seconds of stagger are the values this README uses; the wait before a row is tried again is drawn as three seconds and is thirty by default.
+The lists, the numbers of files and the seconds are the animation's, and so is an `inline` limit under 8 files, which makes every change drawn, the refused one of 8 included, a run. The two slots, the batch of ten and the two seconds of stagger are the values this README uses; the wait before a row is tried again is drawn as three seconds and is thirty by default.
 
 ## License
 
