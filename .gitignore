@@ -1,0 +1,5 @@
+_build/
+deps/
+doc/
+*.ez
+.elixir_ls/
