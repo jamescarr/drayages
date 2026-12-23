@@ -84,6 +84,48 @@ Drayages.sentence(MyApp.Files.Move, params, tally)
 
 `Drayages.Selection` holds the ticked rows of a list (some rows of the page, or every row that matches) and turns them into the scope `start/5` takes. A run in the background broadcasts `{:bulk_run, id}` on `Drayages.topic/1` of its subject after every change; `Drayages.describe/1` says how far it is.
 
+### Range selection
+
+`Drayages.Selection.update/3` takes a range when a row's event carries `"from"`, the id of the box used before it: every row of the page from that one to this one takes what the clicked row becomes, ticked when it was not ticked and unticked when it was. A `"from"` that is not an id of the page changes nothing more: the box flips its own row.
+
+The library ships no JavaScript. In a LiveView the browser sends `"from"` through `LiveSocket`'s click metadata, which is merged into the event's params beside `phx-value-id`. Mark each row's box and give it the row's id (ids are strings):
+
+```heex
+<input
+  type="checkbox"
+  phx-click="select"
+  phx-value-id={row.id}
+  checked={Drayages.Selection.member?(@selected, row.id)}
+  data-select-row
+/>
+```
+
+In `app.js`, remember the box used last and send it while Shift is held:
+
+```javascript
+let lastBox = null
+const selectFrom = (event, el) => {
+  if (!el.hasAttribute("data-select-row")) return {}
+  const from = event.shiftKey ? lastBox : null
+  lastBox = el.getAttribute("phx-value-id")
+  return from && from !== lastBox ? {from} : {}
+}
+
+const liveSocket = new LiveSocket("/live", Socket, {
+  params: {_csrf_token: csrfToken},
+  metadata: {click: selectFrom},
+})
+```
+
+Shift and a click on a box, or Shift and Space, then sends `%{"id" => id, "from" => from}`, and one handler serves both a single row and a range:
+
+```elixir
+def handle_event("select", params, socket),
+  do: {:noreply, update(socket, :selected, &Drayages.Selection.update(&1, params, page_ids(socket)))}
+```
+
+`page_ids/1` is the host's: the ids of the page shown, in the order the page lists them. That order decides what lies between two boxes.
+
 ## License
 
 Apache-2.0
